@@ -6,11 +6,26 @@ import hmac
 import json
 import os
 import secrets
-from datetime import datetime, timedelta
+import time
+
+
+MIN_SECRET_KEY_LENGTH = 32
+PLACEHOLDER_SECRET_KEYS = {"dev-secret-change-me", "change_me_for_signed_access_tokens"}
+
+
+def validate_secret_key() -> None:
+    """Refuse to run with a missing, placeholder or short SECRET_KEY, since anyone could forge tokens."""
+    key = os.getenv("SECRET_KEY", "")
+    if key in PLACEHOLDER_SECRET_KEYS or len(key) < MIN_SECRET_KEY_LENGTH:
+        raise RuntimeError(
+            f"SECRET_KEY must be set to a random value of at least {MIN_SECRET_KEY_LENGTH} characters. "
+            'Generate one with: python -c "import secrets; print(secrets.token_urlsafe(48))"'
+        )
 
 
 def _secret_key() -> bytes:
-    return os.getenv("SECRET_KEY", "dev-secret-change-me").encode("utf-8")
+    validate_secret_key()
+    return os.environ["SECRET_KEY"].encode("utf-8")
 
 
 def _b64url(raw: bytes) -> str:
@@ -46,7 +61,7 @@ def create_access_token(user_id: str, email: str, expires_minutes: int = 60 * 24
     payload = {
         "sub": user_id,
         "email": email,
-        "exp": int((datetime.utcnow() + timedelta(minutes=expires_minutes)).timestamp()),
+        "exp": int(time.time()) + expires_minutes * 60,
     }
     signing_input = f"{_b64url(json.dumps(header, separators=(',', ':')).encode())}.{_b64url(json.dumps(payload, separators=(',', ':')).encode())}"
     signature = hmac.new(_secret_key(), signing_input.encode("ascii"), hashlib.sha256).digest()
@@ -62,7 +77,7 @@ def decode_access_token(token: str) -> dict:
         if not hmac.compare_digest(actual, expected):
             raise ValueError("Invalid signature")
         payload = json.loads(_b64url_decode(payload_raw))
-        if int(payload.get("exp", 0)) < int(datetime.utcnow().timestamp()):
+        if int(payload.get("exp", 0)) < int(time.time()):
             raise ValueError("Token expired")
         return payload
     except Exception as exc:

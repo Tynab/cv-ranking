@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import os
 from io import BytesIO
 from pathlib import Path
 
 
 SUPPORTED_EXTENSIONS = {"txt", "md", "pdf", "docx"}
+
+
+def max_pdf_pages() -> int:
+    return int(os.getenv("MAX_PDF_PAGES", "50"))
 
 
 def decode_text(raw_bytes: bytes) -> str:
@@ -30,6 +35,8 @@ def extract_text_from_bytes(file_name: str, raw_bytes: bytes) -> str:
         from pypdf import PdfReader
 
         reader = PdfReader(BytesIO(raw_bytes))
+        if len(reader.pages) > max_pdf_pages():
+            raise ValueError(f"{file_name} has more than {max_pdf_pages()} pages")
         text = "\n\n".join(page.extract_text() or "" for page in reader.pages).strip()
         if not text:
             raise ValueError(f"Could not extract text from {file_name}. The PDF may be scanned.")
