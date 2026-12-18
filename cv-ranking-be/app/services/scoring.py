@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 
 from app.models import (
     CandidateScore,
@@ -23,7 +23,6 @@ KNOWN_SKILLS = [
     "java",
     "spring",
     "node.js",
-    "nodejs",
     "typescript",
     "javascript",
     "react",
@@ -218,10 +217,73 @@ def default_rubric() -> list[RubricCriterion]:
     ]
 
 
+# A skill counts as present when one of these more specific skills is present.
+SKILL_IMPLIED_BY = {
+    "sql": ["postgresql", "mysql"],
+}
+
+EDUCATION_MARKERS = [
+    "education",
+    "academic",
+    "university",
+    "college",
+    "bachelor",
+    "degree",
+    "học vấn",
+    "đại học",
+    "cao đẳng",
+    "trình độ",
+]
+
+EXPERIENCE_MARKERS = [
+    "experience",
+    "employment",
+    "work history",
+    "career",
+    "projects",
+    "kinh nghiệm",
+    "quá trình làm việc",
+    "dự án",
+]
+
+MAX_PLAUSIBLE_YEARS = 50
+
+# "5 years", "3+ yrs", "2 năm", but not "32 years old", "2 years ago" or "25 tuổi".
+YEARS_PATTERN = re.compile(
+    r"(?<![\d.])(\d{1,2})(?:\.\d+)?\s*\+?\s*(?:years?|yrs?|năm)(?!\w)(?!\s*(?:old|of age|ago|tuổi|trước))"
+)
+
+_MONTH = r"(?:(\d{1,2})\s*[/.-]\s*|[a-zà-ỹ]{3,9}\.?\s+)?"
+DATE_RANGE_PATTERN = re.compile(
+    rf"{_MONTH}((?:19|20)\d{{2}})\s*(?:-|–|—|to|until|đến|tới)\s*"
+    rf"(?:{_MONTH}((?:19|20)\d{{2}})|(present|now|current|today|hiện tại|nay))"
+)
+
+_TERM_PATTERNS: dict[str, re.Pattern[str]] = {}
+
+
 def normalize_text(text: str) -> str:
     text = (text or "").lower()
-    text = text.replace("node js", "node.js").replace("next js", "next.js")
+    text = text.replace("node js", "node.js").replace("nodejs", "node.js")
+    text = text.replace("next js", "next.js").replace("nextjs", "next.js")
     return re.sub(r"\s+", " ", text).strip()
+
+
+def term_pattern(term: str) -> re.Pattern[str]:
+    """Match a term as a whole word, so "java" does not match "javascript"."""
+    pattern = _TERM_PATTERNS.get(term)
+    if pattern is None:
+        left = r"(?<!\w)" if term[:1].isalnum() else ""
+        # Allow a plural "s" (api/apis, unit test/unit tests).
+        right = r"s?(?!\w)" if term[-1:].isalnum() else ""
+        pattern = re.compile(left + re.escape(term) + right)
+        _TERM_PATTERNS[term] = pattern
+    return pattern
+
+
+def contains_term(normalized_text: str, term: str) -> bool:
+    term = normalize_text(term)
+    return bool(term) and term_pattern(term).search(normalized_text) is not None
 
 
 def clean_line(line: str) -> str:
@@ -241,24 +303,85 @@ def tokenize(text: str) -> set[str]:
 
 def extract_known_terms(text: str, vocabulary: list[str]) -> list[str]:
     normalized = normalize_text(text)
-    return sorted({term for term in vocabulary if term in normalized})
+    found = {term for term in vocabulary if contains_term(normalized, term)}
+    for term in vocabulary:
+        if any(contains_term(normalized, specific) for specific in SKILL_IMPLIED_BY.get(term, [])):
+            found.add(term)
+    return sorted(found)
 
 
 def extract_years(text: str) -> int | None:
-    matches = re.findall(r"(\d+)\s*\+?\s*(?:years?|yrs?|năm)", normalize_text(text))
-    if not matches:
+    """Explicit "N years" statements. Ages ("32 years old") and "N years ago" are ignored."""
+    values = [int(value) for value in YEARS_PATTERN.findall(normalize_text(text))]
+    values = [value for value in values if 0 < value <= MAX_PLAUSIBLE_YEARS]
+    return max(values) if values else None
+
+
+def _month_value(raw: str | None, default: int) -> int:
+    if raw and raw.isdigit() and 1 <= int(raw) <= 12:
+        return int(raw)
+    return default
+
+
+def extract_employment_years(cv_text: str, today: datetime | None = None) -> int | None:
+    """Total years covered by work date ranges such as "03/2019 - present", outside education sections."""
+    today = today or datetime.now(timezone.utc)
+    current_month_index = today.year * 12 + today.month
+    intervals: list[tuple[int, int]] = []
+    in_education = False
+
+    for raw_line in cv_text.splitlines():
+        line = normalize_text(raw_line)
+        if not line:
+            continue
+        if is_heading_like(raw_line) and not DATE_RANGE_PATTERN.search(line):
+            if any(contains_term(line, marker) for marker in EDUCATION_MARKERS):
+                in_education = True
+                continue
+            if any(contains_term(line, marker) for marker in EXPERIENCE_MARKERS):
+                in_education = False
+                continue
+        if in_education or any(contains_term(line, marker) for marker in EDUCATION_MARKERS):
+            continue
+
+        for start_month, start_year, end_month, end_year, ongoing in DATE_RANGE_PATTERN.findall(line):
+            start = int(start_year) * 12 + _month_value(start_month, 1)
+            end = current_month_index if ongoing else int(end_year) * 12 + _month_value(end_month, 12)
+            end = min(end, current_month_index)
+            if start <= end:
+                intervals.append((start, end))
+
+    if not intervals:
         return None
-    return max(int(value) for value in matches)
+
+    intervals.sort()
+    total_months = 0
+    current_start, current_end = intervals[0]
+    for start, end in intervals[1:]:
+        if start <= current_end + 1:
+            current_end = max(current_end, end)
+        else:
+            total_months += current_end - current_start + 1
+            current_start, current_end = start, end
+    total_months += current_end - current_start + 1
+
+    years = total_months // 12
+    return min(years, MAX_PLAUSIBLE_YEARS) if years else None
+
+
+def extract_candidate_years(cv_text: str) -> int | None:
+    values = [value for value in (extract_years(cv_text), extract_employment_years(cv_text)) if value]
+    return max(values) if values else None
 
 
 def is_optional(line: str) -> bool:
     normalized = normalize_text(line)
-    return any(marker in normalized for marker in NICE_TO_HAVE_MARKERS)
+    return any(contains_term(normalized, marker) for marker in NICE_TO_HAVE_MARKERS)
 
 
 def marker_in_line(line: str, markers: list[str]) -> bool:
     normalized = normalize_text(clean_line(line).rstrip(":"))
-    return any(marker in normalized for marker in markers)
+    return any(contains_term(normalized, marker) for marker in markers)
 
 
 def is_heading_like(line: str) -> bool:
@@ -351,7 +474,7 @@ def find_evidence(text: str, terms: list[str], limit: int = 3) -> list[str]:
     evidence: list[str] = []
     for chunk in chunks:
         normalized = normalize_text(chunk)
-        if any(term in normalized for term in terms):
+        if any(contains_term(normalized, term) for term in terms):
             evidence.append(chunk)
         if len(evidence) >= limit:
             break
@@ -363,7 +486,12 @@ def requirement_status(requirement: str, cv_text: str) -> RequirementCheck:
     cv_norm = normalize_text(cv_text)
 
     required_years = extract_years(requirement)
-    candidate_years = extract_years(cv_text)
+    candidate_years = extract_candidate_years(cv_text)
+    expected_skills = extract_known_terms(requirement, KNOWN_SKILLS)
+    if expected_skills and not extract_known_terms(cv_text, expected_skills):
+        # The requirement names concrete skills and the CV shows none of them.
+        return RequirementCheck(requirement=requirement, status="missing")
+
     if required_years:
         if candidate_years and candidate_years >= required_years:
             return RequirementCheck(
@@ -377,8 +505,13 @@ def requirement_status(requirement: str, cv_text: str) -> RequirementCheck:
                 status="partial",
                 evidence=f"CV mentions {candidate_years} years; JD asks for {required_years}.",
             )
+        if expected_skills:
+            return RequirementCheck(
+                requirement=requirement,
+                status="partial",
+                evidence=f"CV shows {', '.join(expected_skills)} but not the years of experience.",
+            )
 
-    expected_skills = extract_known_terms(requirement, KNOWN_SKILLS)
     if expected_skills:
         matched_skills = extract_known_terms(cv_text, expected_skills)
         required_count = 1 if (" or " in req_norm or "/" in requirement) else len(expected_skills)
@@ -396,7 +529,7 @@ def requirement_status(requirement: str, cv_text: str) -> RequirementCheck:
                 evidence=evidence[0] if evidence else f"Matched skills: {', '.join(matched_skills)}.",
             )
 
-    if req_norm and req_norm in cv_norm:
+    if req_norm and contains_term(cv_norm, req_norm):
         evidence = find_evidence(cv_text, [req_norm], limit=1)
         return RequirementCheck(requirement=requirement, status="met", evidence=evidence[0] if evidence else requirement)
 
@@ -426,7 +559,7 @@ def score_required_skills(job: JobProfile, cv_text: str, weight: int) -> Criteri
 
 
 def score_experience(job: JobProfile, cv_text: str, weight: int) -> CriterionScore:
-    candidate_years = extract_years(cv_text) or 0
+    candidate_years = extract_candidate_years(cv_text) or 0
     if job.years_required:
         ratio = min(candidate_years / job.years_required, 1.0)
         reason = f"CV shows {candidate_years} years; JD expects {job.years_required}."
@@ -451,7 +584,7 @@ def score_responsibilities(job: JobProfile, cv_text: str, weight: int) -> Criter
     if not terms:
         terms = sorted(tokenize("\n".join(job.must_have_requirements)))
     cv_norm = normalize_text(cv_text)
-    matched = [term for term in terms if term in cv_norm]
+    matched = [term for term in terms if contains_term(cv_norm, term)]
     ratio = len(matched) / len(terms) if terms else 0.5
     return CriterionScore(
         name="Responsibilities fit",
@@ -465,7 +598,8 @@ def score_responsibilities(job: JobProfile, cv_text: str, weight: int) -> Criter
 
 def score_project_impact(cv_text: str, weight: int) -> CriterionScore:
     impact_terms = ["reduced", "increased", "improved", "launched", "built", "optimized", "%", "giảm", "tăng", "xây"]
-    matched = [term for term in impact_terms if term in normalize_text(cv_text)]
+    cv_norm = normalize_text(cv_text)
+    matched = [term for term in impact_terms if contains_term(cv_norm, term)]
     ratio = min(len(matched) / 4, 1.0)
     return CriterionScore(
         name="Project impact",
@@ -505,8 +639,22 @@ def score_nice_to_have(job: JobProfile, cv_text: str, weight: int) -> CriterionS
 
 
 def score_education(cv_text: str, weight: int) -> CriterionScore:
-    education_terms = ["b.s", "bachelor", "master", "phd", "degree", "cert", "certification", "đại học", "cử nhân", "thạc sĩ"]
-    matched = [term for term in education_terms if term in normalize_text(cv_text)]
+    education_terms = [
+        "b.s",
+        "bachelor",
+        "master",
+        "phd",
+        "degree",
+        "certificate",
+        "certification",
+        "certified",
+        "đại học",
+        "cử nhân",
+        "thạc sĩ",
+        "chứng chỉ",
+    ]
+    cv_norm = normalize_text(cv_text)
+    matched = [term for term in education_terms if contains_term(cv_norm, term)]
     ratio = min(len(matched) / 2, 1.0) if matched else 0.3
     return CriterionScore(
         name="Education and certifications",
@@ -550,7 +698,8 @@ def score_candidate(file_name: str, cv_text: str, job: JobProfile, rubric: list[
     raw_score = round(sum(item.awarded_points for item in criterion_scores), 2)
     overall_score = min(raw_score, 59.0) if missing_must_have else raw_score
 
-    missing_skills = [skill for skill in job.required_skills if skill not in normalize_text(cv_text)]
+    present_skills = set(extract_known_terms(cv_text, job.required_skills))
+    missing_skills = [skill for skill in job.required_skills if skill not in present_skills]
     risks: list[str] = []
     if missing_must_have:
         risks.append(f"Missing must-have: {', '.join(missing_must_have[:4])}")
