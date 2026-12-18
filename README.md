@@ -30,7 +30,8 @@ cd cv-ranking-be
 python -m venv .venv
 source .venv/bin/activate        # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
-cp .env.example .env             # then edit the values you need
+cp .env.example .env             # then set SECRET_KEY (required) and anything else you need
+python -c "import secrets; print(secrets.token_urlsafe(48))"   # prints a value for SECRET_KEY
 uvicorn app.main:app --reload --port 8008
 ```
 
@@ -56,9 +57,13 @@ Open http://localhost:3000, register an account and start a new analysis.
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `FRONTEND_ORIGIN` | `http://localhost:3000` | Allowed CORS origin(s), comma separated. Ports 3000 to 3002 on localhost are always allowed for development. |
-| `SECRET_KEY` | `dev-secret-change-me` | Key that signs access tokens. Set a long random value outside development. |
+| `SECRET_KEY` | none, required | Key that signs access tokens. At least 32 random characters; the API refuses to start without it. |
 | `OPENAI_API_KEY` | empty | Enables the `openai` engine. |
 | `OPENAI_MODEL` | `gpt-5-mini` | Default model for the `openai` engine. |
+| `OPENAI_BATCH_SIZE` | `5` | CVs scored per model call by the `openai` engine. |
+| `MAX_UPLOAD_MB` | `10` | Largest accepted JD or CV file. |
+| `MAX_CV_FILES` | `50` | Most CVs accepted in one ranking. |
+| `MAX_PDF_PAGES` | `50` | Most pages read from one PDF. |
 | `DATABASE_URL` | empty | Full SQLAlchemy URL. Takes priority over the `DB_*` settings. |
 | `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASS`, `DATABASE`, `DB_SSLMODE` | `DB_PORT=5432`, `DB_SSLMODE=require` | PostgreSQL settings, used when host, user and database are all set. |
 

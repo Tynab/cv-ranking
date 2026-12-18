@@ -8,6 +8,7 @@ from typing import Annotated
 from dotenv import load_dotenv
 from fastapi import Depends, File, Form, Header, HTTPException, UploadFile
 from fastapi import FastAPI
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 
@@ -26,7 +27,13 @@ from app.models import (
     RegisterRequest,
     UserResponse,
 )
-from app.security import create_access_token, decode_access_token, hash_password, verify_password
+from app.security import (
+    create_access_token,
+    decode_access_token,
+    hash_password,
+    validate_secret_key,
+    verify_password,
+)
 from app.services.parser import SUPPORTED_EXTENSIONS, extract_text_from_bytes, guess_person_name
 from app.services.openai_scoring import rank_candidates_with_openai
 from app.services.scoring import rank_candidates
@@ -51,6 +58,7 @@ DEV_FRONTEND_ORIGINS = [
 
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    validate_secret_key()
     init_db()
     yield
 
@@ -153,6 +161,27 @@ def me(current_user: User = Depends(get_current_user)) -> UserResponse:
     return serialize_user(current_user)
 
 
+def max_upload_bytes() -> int:
+    return int(float(os.getenv("MAX_UPLOAD_MB", "10")) * 1024 * 1024)
+
+
+def max_cv_files() -> int:
+    return int(os.getenv("MAX_CV_FILES", "50"))
+
+
+async def read_upload(upload: UploadFile, fallback_name: str) -> tuple[str, bytes]:
+    """Read at most the size limit, so a huge upload cannot exhaust memory."""
+    file_name = upload.filename or fallback_name
+    limit = max_upload_bytes()
+    data = await upload.read(limit + 1)
+    if len(data) > limit:
+        raise HTTPException(
+            status_code=413,
+            detail=f"{file_name} is larger than {os.getenv('MAX_UPLOAD_MB', '10')} MB.",
+        )
+    return file_name, data
+
+
 @app.post("/api/rank", response_model=RankingResponse)
 async def rank_endpoint(
     jd: Annotated[UploadFile, File(description="Job description file")],
@@ -165,35 +194,64 @@ async def rank_endpoint(
 ) -> RankingResponse:
     if not cvs:
         raise HTTPException(status_code=400, detail="Upload at least one CV file.")
+    if len(cvs) > max_cv_files():
+        raise HTTPException(status_code=413, detail=f"Upload at most {max_cv_files()} CV files at a time.")
 
+    normalized_engine = engine.strip().lower()
+    if normalized_engine not in {"heuristic", "openai"}:
+        raise HTTPException(status_code=400, detail="engine must be 'heuristic' or 'openai'.")
+    if normalized_engine == "openai" and not os.getenv("OPENAI_API_KEY"):
+        raise HTTPException(status_code=400, detail="OPENAI_API_KEY is missing in backend .env.")
+
+    jd_upload = await read_upload(jd, "job_description.txt")
+    cv_uploads = [await read_upload(cv, "candidate_cv.txt") for cv in cvs]
+
+    # Parsing, scoring, the OpenAI call and the database work are all blocking, so they run in a
+    # worker thread instead of on the event loop that serves every other request.
+    return await run_in_threadpool(
+        rank_and_store,
+        jd_upload=jd_upload,
+        cv_uploads=cv_uploads,
+        engine=normalized_engine,
+        model=model,
+        analysis_title=analysis_title,
+        user_id=current_user.id,
+        db=db,
+    )
+
+
+def rank_and_store(
+    *,
+    jd_upload: tuple[str, bytes],
+    cv_uploads: list[tuple[str, bytes]],
+    engine: str,
+    model: str | None,
+    analysis_title: str | None,
+    user_id: str,
+    db: Session,
+) -> RankingResponse:
+    jd_name, jd_bytes = jd_upload
     try:
-        jd_text = extract_text_from_bytes(jd.filename or "job_description.txt", await jd.read())
+        jd_text = extract_text_from_bytes(jd_name, jd_bytes)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Could not read JD: {exc}") from exc
 
     cv_documents: list[tuple[str, str]] = []
     errors: list[str] = []
-    for cv in cvs:
-        file_name = cv.filename or "candidate_cv.txt"
+    for file_name, raw_bytes in cv_uploads:
         try:
             extension = file_name.rsplit(".", 1)[-1].lower() if "." in file_name else ""
             if extension not in SUPPORTED_EXTENSIONS:
                 errors.append(f"{file_name}: unsupported file type")
                 continue
-            cv_documents.append((file_name, extract_text_from_bytes(file_name, await cv.read())))
+            cv_documents.append((file_name, extract_text_from_bytes(file_name, raw_bytes)))
         except Exception as exc:
             errors.append(f"{file_name}: {exc}")
 
     if not cv_documents:
         raise HTTPException(status_code=400, detail={"message": "No CV files could be read.", "errors": errors})
 
-    normalized_engine = engine.strip().lower()
-    if normalized_engine not in {"heuristic", "openai"}:
-        raise HTTPException(status_code=400, detail="engine must be 'heuristic' or 'openai'.")
-
-    if normalized_engine == "openai":
-        if not os.getenv("OPENAI_API_KEY"):
-            raise HTTPException(status_code=400, detail="OPENAI_API_KEY is missing in backend .env.")
+    if engine == "openai":
         try:
             response = rank_candidates_with_openai(
                 jd_text=jd_text,
@@ -211,9 +269,9 @@ async def rank_endpoint(
             break
 
     jd_profile = JDProfileRecord(
-        user_id=current_user.id,
-        title=response.job_profile.title,
-        file_name=jd.filename or "job_description.txt",
+        user_id=user_id,
+        title=response.job_profile.title[:255],
+        file_name=jd_name[:255],
         content=jd_text,
         extracted_profile=response.job_profile.model_dump(mode="json"),
     )
@@ -223,9 +281,9 @@ async def rank_endpoint(
     for file_name, cv_text in cv_documents:
         db.add(
             CVProfileRecord(
-                user_id=current_user.id,
-                candidate_name=guess_person_name(cv_text, file_name),
-                file_name=file_name,
+                user_id=user_id,
+                candidate_name=guess_person_name(cv_text, file_name)[:255],
+                file_name=file_name[:255],
                 content=cv_text,
             )
         )
@@ -235,10 +293,9 @@ async def rank_endpoint(
     average_score = (
         sum(candidate.overall_score for candidate in response.candidates) / candidate_count if candidate_count else 0
     )
-    result_json = response.model_dump(mode="json")
     db.add(
         AnalysisRecord(
-            user_id=current_user.id,
+            user_id=user_id,
             jd_profile_id=jd_profile.id,
             title=(analysis_title or response.job_profile.title or "Untitled analysis")[:255],
             engine=response.engine,
@@ -246,7 +303,7 @@ async def rank_endpoint(
             candidate_count=candidate_count,
             qualified_count=qualified_count,
             average_score=average_score,
-            result_json=result_json,
+            result_json=response.model_dump(mode="json"),
         )
     )
     db.commit()
